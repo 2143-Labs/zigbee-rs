@@ -167,6 +167,9 @@ pub struct Nlme<M> {
     // (3.6.3.7). Volatile link health: a reboot has no failed transmissions
     // behind it, so this never reaches the flash-backed neighbor table
     transmit_failures: spin::RwLock<StorageVec<(ShortAddress, u8), MAX_NEIGBOUR_TABLE>>,
+    // link quality of the last received frame. It changes with every frame, so
+    // it stays out of the flash-backed neighbor table
+    last_lqi: AtomicU8,
 }
 
 /// Keepalive method negotiated with the router parent (3.6.10.3).
@@ -207,6 +210,7 @@ where
             leave_indication: Signal::new(),
             nwk_status_indication: Signal::new(),
             transmit_failures: spin::RwLock::new(StorageVec::new()),
+            last_lqi: AtomicU8::new(0),
         }
     }
 
@@ -214,6 +218,15 @@ where
     /// counters without pulling chip-specific RNG into the core crate.
     pub fn random_u8(&self) -> u8 {
         self.mac.random_u8()
+    }
+
+    /// Link quality of the last frame this device received (IEEE 802.15.4
+    /// 6.9.8), 0 to 255, or 0 before the first one.
+    ///
+    /// An end device receives through its parent, so this is the quality of
+    /// the link to it.
+    pub fn last_lqi(&self) -> u8 {
+        self.last_lqi.load(Ordering::Relaxed)
     }
 
     /// 3.2.2.19 - take a pending NLME-LEAVE.indication, if any.
@@ -901,7 +914,10 @@ where
     async fn poll_parent(&self, buf: &mut [u8]) -> Result<Option<usize>, NetworkError> {
         let coord_addr = self.parent_address()?;
         match self.mac.poll_data(coord_addr, buf).await {
-            Ok((len, _lqi)) => Ok(Some(len)),
+            Ok((len, lqi)) => {
+                self.last_lqi.store(lqi, Ordering::Relaxed);
+                Ok(Some(len))
+            }
             Err(MacError::NoData) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -932,7 +948,8 @@ where
         &self,
         buf: &'a mut [u8],
     ) -> Result<Option<NwkDataFrame<'a>>, NetworkError> {
-        let (len, _lqi) = self.mac.receive(buf).await?;
+        let (len, lqi) = self.mac.receive(buf).await?;
+        self.last_lqi.store(lqi, Ordering::Relaxed);
         self.process_received_nwk_frame(&mut buf[..len]).await
     }
 
@@ -2894,6 +2911,32 @@ mod tests {
         block_on(nlme.handle_nwk_command(&header, Command::Leave(leave)));
 
         assert_eq!(nlme.nib().network_address(), 0x1234);
+    }
+
+    #[test]
+    fn the_last_link_quality_follows_received_frames() {
+        let mut mac = MockMlme::new();
+        // the quality is known even when the frame turns out to be useless
+        mac.expect_receive().times(1).returning(|_| Ok((3, 90)));
+        mac.expect_poll_data()
+            .times(1)
+            .returning(|_, _| Ok((3, 201)));
+        mac.expect_poll_data()
+            .times(1)
+            .returning(|_, _| Err(MacError::NoData));
+
+        let (_guard, nlme) = make_nlme(mac);
+        seed_joined_nib(&nlme);
+        let mut buf = [0u8; 128];
+        assert_eq!(nlme.last_lqi(), 0);
+
+        let _ = block_on(nlme.receive_nwk_frame(&mut buf));
+        assert_eq!(nlme.last_lqi(), 90);
+        let _ = block_on(nlme.poll_nwk_frame(&mut buf));
+        assert_eq!(nlme.last_lqi(), 201);
+        // an empty poll carries no frame
+        let _ = block_on(nlme.poll_nwk_frame(&mut buf));
+        assert_eq!(nlme.last_lqi(), 201);
     }
 
     #[test]
