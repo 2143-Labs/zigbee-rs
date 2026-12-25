@@ -31,6 +31,9 @@
 //! [`Stack::link_maintenance`] if they need tasks of their own.
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 pub mod config;
 pub mod stack;
 

@@ -152,6 +152,7 @@ fn stack_config() -> StackConfig<'static> {
             extended_pan_id: IeeeAddress(EXTENDED_PAN_ID),
             channels: CHANNEL..CHANNEL + 1,
             scan_duration: SCAN_DURATION,
+            forget_on_failed_rejoin: true,
         },
         DeviceConfig {
             logical_type: LogicalType::EndDevice,
