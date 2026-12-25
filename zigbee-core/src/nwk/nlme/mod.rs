@@ -170,6 +170,10 @@ pub struct Nlme<M> {
     // link quality of the last received frame. It changes with every frame, so
     // it stays out of the flash-backed neighbor table
     last_lqi: AtomicU8,
+    // the channel this device's network operates on. A join clears the
+    // discovery fields of the neighbor table, the channel among them
+    // (3.6.1.4.1.1), so it is kept here
+    channel: AtomicU8,
 }
 
 /// Keepalive method negotiated with the router parent (3.6.10.3).
@@ -211,6 +215,7 @@ where
             nwk_status_indication: Signal::new(),
             transmit_failures: spin::RwLock::new(StorageVec::new()),
             last_lqi: AtomicU8::new(0),
+            channel: AtomicU8::new(0),
         }
     }
 
@@ -227,6 +232,16 @@ where
     /// the link to it.
     pub fn last_lqi(&self) -> u8 {
         self.last_lqi.load(Ordering::Relaxed)
+    }
+
+    /// The channel of the network this device is on, or was last resumed on:
+    /// what a wildcard join found, or a rejoin after the network moved. `0`
+    /// before the first [`Self::resume`] or join.
+    ///
+    /// Save it with the extended PAN id to resume on the right channel after a
+    /// reset.
+    pub fn channel(&self) -> u8 {
+        self.channel.load(Ordering::Relaxed)
     }
 
     /// 3.2.2.19 - take a pending NLME-LEAVE.indication, if any.
@@ -425,6 +440,7 @@ where
             MacConfig::channel(channel)
         };
         self.mac.configure(config).await;
+        self.channel.store(channel, Ordering::Relaxed);
 
         on_a_network
     }
@@ -1506,6 +1522,8 @@ where
                                 }
                             });
 
+                            self.channel.store(parent_channel, Ordering::Relaxed);
+
                             return NlmeJoinConfirm {
                                 status: NlmeJoinStatus::Success,
                                 network_address: assigned_addr,
@@ -1719,6 +1737,11 @@ where
         if request.extended_pan_id.0 != 0 {
             self.nib()
                 .update_extended_panid(|value| *value = request.extended_pan_id.0);
+        }
+
+        // 0 is the remembered parent, on the channel the radio already had
+        if channel != 0 {
+            self.channel.store(channel, Ordering::Relaxed);
         }
 
         NlmeJoinConfirm {
@@ -2242,6 +2265,9 @@ mod tests {
         assert_eq!(confirm.network_address.0, 0x1234);
         assert_eq!(confirm.extended_pan_id.0, 0xDEAD);
         assert_eq!(confirm.channel, 11);
+        // the join cleared it from the neighbor table
+        assert_eq!(nlme.nib().neighbor_table()[0].logical_channel, 0);
+        assert_eq!(nlme.channel(), 11);
 
         assert_eq!(nlme.nib().network_address(), 0x1234);
         assert_eq!(*nlme.nib().extended_panid(), 0xDEAD);
@@ -3322,6 +3348,27 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn the_channel_follows_a_network_that_moved() {
+        let mut mac = MockMlme::new();
+        mac.expect_configure().returning(|_| ());
+        let (_guard, nlme) = make_nlme(mac);
+        seed_joined_nib(&nlme);
+        let response = || RejoinResponse {
+            network_address: ShortAddress(0x1234),
+            status: 0,
+        };
+
+        assert!(block_on(nlme.resume(15)));
+        assert_eq!(nlme.channel(), 15);
+        // through the remembered parent: still the same channel
+        block_on(nlme.rejoin_confirm(response(), &rejoin_request(0xDEAD), 0));
+        assert_eq!(nlme.channel(), 15);
+        // through a parent a scan found elsewhere
+        block_on(nlme.rejoin_confirm(response(), &rejoin_request(0xDEAD), 20));
+        assert_eq!(nlme.channel(), 20);
     }
 
     #[test]
