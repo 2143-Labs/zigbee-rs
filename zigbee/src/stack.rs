@@ -14,6 +14,7 @@ use zigbee_core::nwk::nlme::NetworkError;
 use zigbee_core::nwk::nlme::Nlme;
 use zigbee_core::nwk::nlme::management::NlmeJoinConfirm;
 use zigbee_core::nwk::nlme::management::NlmeJoinStatus;
+use zigbee_core::nwk::nlme::management::NlmeNwkStatusIndication;
 use zigbee_core::storage::NoStorage;
 use zigbee_core::storage::StorageDriver;
 use zigbee_core::zdo::ClusterRequestHandler;
@@ -124,6 +125,22 @@ where
 
         drive(network, receive, persist).await
     }
+}
+
+/// What [`Stack::link_maintenance`] reacts to without waiting for the next
+/// keepalive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trouble {
+    /// A leave that does not ask this device back.
+    Removed,
+    /// A leave that does (3.6.1.10.4).
+    RejoinRequested,
+    /// Too many transmissions in a row went unanswered (3.6.3.7.1).
+    ParentLinkFailed,
+}
+
+fn is_parent_link_failure(indication: &NlmeNwkStatusIndication) -> bool {
+    indication.status == NetworkStatusCode::ParentLinkFailure
 }
 
 /// A configured extended PAN id of zero steers onto any network (BDB 8.2).
@@ -401,24 +418,23 @@ where
                 .nlme()
                 .keepalive_interval_ms()
                 .unwrap_or(config.timing().default_keepalive_interval_ms);
-            if with_timeout(device.wait_removed(), delay.delay_ms(interval))
-                .await
-                .is_some()
-            {
-                return StackStopped::Left;
-            }
+            // a negotiated interval can be over an hour, so trouble reported
+            // meanwhile must not wait for its end
+            let reported = with_timeout(self.trouble(), delay.delay_ms(interval)).await;
 
             // the error already covers a drained local end-device timeout
-            let keepalive_failed = self.keepalive().await.is_err();
+            let keepalive_failed = reported.is_none() && self.keepalive().await.is_err();
             // the keepalive may itself have fetched the leave
-            if device.take_removed() {
+            if reported == Some(Trouble::Removed) || device.take_removed() {
                 return StackStopped::Left;
             }
-            let parent_link_failed = matches!(
-                device.nlme().take_nwk_status_indication(),
-                Some(indication) if indication.status == NetworkStatusCode::ParentLinkFailure
-            );
-            let rejoin_requested = device.take_rejoin_request();
+            let parent_link_failed = reported == Some(Trouble::ParentLinkFailed)
+                || device
+                    .nlme()
+                    .take_nwk_status_indication()
+                    .is_some_and(|indication| is_parent_link_failure(&indication));
+            let rejoin_requested =
+                reported == Some(Trouble::RejoinRequested) || device.take_rejoin_request();
 
             if !(keepalive_failed || parent_link_failed || rejoin_requested) {
                 continue;
@@ -444,6 +460,32 @@ where
                 Err(e) => return StackStopped::Error(e),
             }
         }
+    }
+
+    // waits for whatever takes this device off its network
+    async fn trouble(&self) -> Trouble {
+        let mut removed = pin!(self.device.wait_removed());
+        let mut rejoin = pin!(self.device.wait_rejoin_request());
+        let mut link = pin!(async {
+            loop {
+                let indication = self.device.nlme().wait_nwk_status_indication().await;
+                if is_parent_link_failure(&indication) {
+                    break;
+                }
+            }
+        });
+        core::future::poll_fn(|cx| {
+            if removed.as_mut().poll(cx).is_ready() {
+                Poll::Ready(Trouble::Removed)
+            } else if rejoin.as_mut().poll(cx).is_ready() {
+                Poll::Ready(Trouble::RejoinRequested)
+            } else if link.as_mut().poll(cx).is_ready() {
+                Poll::Ready(Trouble::ParentLinkFailed)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     }
 
     // one keepalive per keepalive interval (3.6.10.3); relies on a running
@@ -903,5 +945,47 @@ mod tests {
         // that the network is still known
         assert!(matches!(stopped, StackStopped::Rejoin(_)));
         assert_eq!(nib::get_ref().network_address(), OUR_ADDRESS);
+    }
+
+    /// A keepalive interval that has not passed yet.
+    struct LongDelay;
+
+    impl DelayNs for LongDelay {
+        async fn delay_ns(&mut self, _ns: u32) {
+            core::future::pending().await
+        }
+    }
+
+    #[test]
+    fn a_lost_parent_is_not_left_for_the_next_keepalive() {
+        let _guard = joined_information_base(NETWORK);
+        let mac = SilentMac::default();
+        let stack = stack(&mac, false);
+        let _ = leave_request(); // for its keys and its parent
+
+        // 3.6.3.7: three transmissions in a row that nobody acknowledged
+        for _ in 0..3 {
+            assert!(block_on(stack.device().announce_self()).is_err());
+        }
+        let stopped = block_on(stack.link_maintenance(&mut LongDelay));
+
+        assert!(matches!(stopped, StackStopped::Rejoin(_)));
+        assert!(!mac.scanned.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_healthy_link_waits_for_the_next_keepalive() {
+        let _guard = joined_information_base(NETWORK);
+        let mac = SilentMac::default();
+        let stack = stack(&mac, false);
+        let _ = leave_request();
+        assert!(block_on(stack.device().announce_self()).is_err());
+
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        let mut delay = LongDelay;
+        let mut maintenance = pin!(stack.link_maintenance(&mut delay));
+
+        assert!(maintenance.as_mut().poll(&mut cx).is_pending());
+        assert!(mac.scanned.borrow().is_empty());
     }
 }
