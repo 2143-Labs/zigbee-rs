@@ -1322,6 +1322,18 @@ where
         channels: core::ops::Range<u8>,
         duration: u8,
     ) -> Result<NlmeNetworkDiscoveryConfirm, NetworkError> {
+        self.discover(channels, duration, |neighbor| neighbor.permit_joining)
+            .await
+    }
+
+    /// Scan, and fill the neighbor table with what answered: those `wanted`
+    /// first, then the best heard, as far as the table reaches.
+    async fn discover(
+        &self,
+        channels: core::ops::Range<u8>,
+        duration: u8,
+        wanted: impl Fn(&NwkNeighbor) -> bool,
+    ) -> Result<NlmeNetworkDiscoveryConfirm, NetworkError> {
         let scan_result = self
             .mac
             .scan_network(ScanType::Active, channels, duration)
@@ -1329,7 +1341,7 @@ where
 
         // populate the neighbor table with mandatory fields (Table 3-63)
         // and optional discovery-time fields (Table 3-64)
-        let neighbor_table = scan_result
+        let heard = scan_result
             .pan_descriptor
             .iter()
             .filter_map(|pd| match pd.coord_address {
@@ -1369,11 +1381,11 @@ where
                     pan_id: pd.coord_pan_id.0,
                 }),
                 Address::Extended(_, _) => None,
-            })
-            .collect();
+            });
+        let neighbor_table = Self::best_neighbors(heard, wanted);
 
         self.nib()
-            .update_neighbor_table(|value| *value = StorageVec(neighbor_table));
+            .update_neighbor_table(|value| *value = neighbor_table);
 
         // build network descriptors for the confirm primitive
         let network_descriptors = scan_result
@@ -1385,6 +1397,27 @@ where
         Ok(NlmeNetworkDiscoveryConfirm {
             network_descriptor: network_descriptors,
         })
+    }
+
+    /// The neighbors worth a place in the table when more answered a scan than
+    /// it holds, as every router of every network in reach does.
+    fn best_neighbors(
+        heard: impl Iterator<Item = NwkNeighbor>,
+        wanted: impl Fn(&NwkNeighbor) -> bool,
+    ) -> StorageVec<NwkNeighbor, MAX_NEIGBOUR_TABLE> {
+        let rank = |neighbor: &NwkNeighbor| (wanted(neighbor), neighbor.lqi);
+        let mut table = StorageVec::new();
+        for neighbor in heard {
+            let Err(neighbor) = table.push(neighbor) else {
+                continue;
+            };
+            if let Some(worst) = table.iter_mut().min_by_key(|kept| rank(kept))
+                && rank(worst) < rank(&neighbor)
+            {
+                *worst = neighbor;
+            }
+        }
+        table
     }
 
     /// 3.2.2.5
@@ -1638,7 +1671,14 @@ where
             request.scan_channels
         );
         if let Err(e) = self
-            .network_discovery(request.scan_channels.clone(), request.scan_duration)
+            .discover(
+                request.scan_channels.clone(),
+                request.scan_duration,
+                |neighbor| {
+                    request.extended_pan_id.0 == 0
+                        || neighbor.extended_pan_id == request.extended_pan_id
+                },
+            )
             .await
         {
             defmt_or_log::warn!("[NWK-REJOIN] scan failed: {:?}", e);
@@ -3348,6 +3388,23 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_crowded_scan_keeps_the_wanted_and_then_the_best_heard() {
+        let foreign = (0..40).map(|n: u8| make_neighbor(0xBBBB, u16::from(n) + 1, 0xBEEF, n, 1));
+        // heard last and worst
+        let ours = make_neighbor(0xAAAA, 0x4321, 0xDEAD, 0, 1);
+
+        let table =
+            Nlme::<MockMlme>::best_neighbors(foreign.chain(core::iter::once(ours)), |neighbor| {
+                neighbor.extended_pan_id.0 == 0xDEAD
+            });
+
+        assert_eq!(table.len(), MAX_NEIGBOUR_TABLE);
+        assert!(table.iter().any(|n| n.network_address.0 == 0x4321));
+        // the others are the fifteen best
+        assert_eq!(table.iter().filter(|n| n.lqi >= 25).count(), 15);
     }
 
     #[test]
