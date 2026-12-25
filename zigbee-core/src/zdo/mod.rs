@@ -74,6 +74,9 @@ pub struct ZigbeeDevice<M> {
     node_desc_rsp: Signal<descriptor::NodeDescRsp>,
     // set when a leave asked this device to rejoin (3.6.1.10.4 step 1)
     rejoin_requested: SingleWaiterEvent,
+    // set when a leave took this device off the network without asking it back
+    // (3.6.1.10.4 step 2)
+    removed: SingleWaiterEvent,
 }
 
 // Zigbee Device Profile identifier (endpoint 0)
@@ -227,6 +230,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
             joined: MultiWaiterEvent::new(),
             node_desc_rsp: Signal::new(),
             rejoin_requested: SingleWaiterEvent::new(),
+            removed: SingleWaiterEvent::new(),
         }
     }
 
@@ -652,6 +656,8 @@ impl<M: Mlme> ZigbeeDevice<M> {
     // open or close the join gate, keeping the APS layer's view in sync
     fn mark_joined(&self, joined: bool) {
         if joined {
+            // back on a network: an earlier removal is over
+            self.removed.reset();
             self.joined.signal();
         } else {
             self.joined.reset();
@@ -673,12 +679,38 @@ impl<M: Mlme> ZigbeeDevice<M> {
             "[ZDO] removed from the network (rejoin={})",
             indication.rejoin
         );
+        self.left_network(indication.rejoin);
+    }
+
+    // another device took this one off the network: park the receive loop and
+    // tell the higher layer what to do about it. 3.6.1.10.4 step 1: a leave
+    // with the rejoin flag keeps the NIB and asks the device back onto the
+    // network — the higher layer drives it
+    fn left_network(&self, rejoin: bool) {
         self.mark_joined(false);
-        // 3.6.1.10.4 step 1: a leave with the rejoin flag keeps the NIB and
-        // asks the device back onto the network — the higher layer drives it
-        if indication.rejoin {
+        if rejoin {
             self.rejoin_requested.signal();
+        } else {
+            self.removed.signal();
         }
+    }
+
+    /// Wait until another device removed this one from the network without
+    /// asking it to rejoin (3.6.1.10.3, 2.4.3.3.5).
+    ///
+    /// Consumes the removal. Only one task may wait at a time.
+    pub async fn wait_removed(&self) {
+        self.removed.wait().await;
+    }
+
+    /// Whether another device removed this one from the network without asking
+    /// it to rejoin. Consumes the removal, like [`Self::wait_removed`].
+    pub fn take_removed(&self) -> bool {
+        if !self.removed.is_set() {
+            return false;
+        }
+        self.removed.reset();
+        true
     }
 
     /// Whether a leave asked this device to rejoin the network (3.6.1.10.4).
@@ -942,6 +974,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
         }
 
         if let Some(request) = leave_after_reply {
+            let rejoin = request.rejoin;
             let confirm = self.nlme.leave(request).await;
             defmt_or_log::info!(
                 "[ZDO] leaving network after Mgmt_Leave_req: {:?}",
@@ -949,7 +982,7 @@ impl<M: Mlme> ZigbeeDevice<M> {
             );
             // a self-leave yields a confirm, not an indication (3.2.2.18), so
             // close the gate here
-            self.mark_joined(false);
+            self.left_network(rejoin);
         }
         Ok(())
     }

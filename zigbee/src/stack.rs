@@ -20,6 +20,7 @@ use zigbee_core::zdo::ClusterRequestHandler;
 use zigbee_core::zdo::ZigbeeDevice;
 use zigbee_mac::mlme::Mlme;
 use zigbee_types::ShortAddress;
+use zigbee_types::sync::with_timeout;
 
 use crate::config::StackConfig;
 
@@ -44,6 +45,10 @@ pub enum StackStopped {
     Commissioning(NlmeJoinStatus),
     /// The network was lost and no rejoin got the device back (3.6.10.10).
     Rejoin(NlmeJoinStatus),
+    /// Another device removed this one from the network for good (3.6.1.10.3,
+    /// 2.4.3.3.5). The Trust Center link keys are still held; clear them with
+    /// [`Stack::forget_network`].
+    Left,
     /// A layer below reported an error.
     Error(NetworkError),
 }
@@ -114,10 +119,7 @@ where
                 Err(e) => return StackStopped::Error(e),
             }
 
-            match self.link_maintenance(&mut main_delay).await {
-                Ok(confirm) => StackStopped::Rejoin(confirm.status),
-                Err(e) => StackStopped::Error(e),
-            }
+            self.link_maintenance(&mut main_delay).await
         };
 
         drive(network, receive, persist).await
@@ -387,12 +389,11 @@ where
     /// (3.6.3.7.1), and a leave asking the device to come back (3.6.1.10.4).
     /// Recovery is [`ZigbeeDevice::rejoin`], which keeps the keys.
     ///
-    /// Returns only when the device is off the network for good.
+    /// Returns only when the device is off the network for good: no rejoin got
+    /// it back ([`StackStopped::Rejoin`]), or it was removed without being
+    /// asked to rejoin ([`StackStopped::Left`]).
     /// [`Self::run`] drives this for you.
-    pub async fn link_maintenance(
-        &self,
-        delay: &mut impl DelayNs,
-    ) -> Result<NlmeJoinConfirm, NetworkError> {
+    pub async fn link_maintenance(&self, delay: &mut impl DelayNs) -> StackStopped {
         let device = &self.device;
         let config = &self.config;
         loop {
@@ -400,10 +401,19 @@ where
                 .nlme()
                 .keepalive_interval_ms()
                 .unwrap_or(config.timing().default_keepalive_interval_ms);
-            delay.delay_ms(interval).await;
+            if with_timeout(device.wait_removed(), delay.delay_ms(interval))
+                .await
+                .is_some()
+            {
+                return StackStopped::Left;
+            }
 
             // the error already covers a drained local end-device timeout
             let keepalive_failed = self.keepalive().await.is_err();
+            // the keepalive may itself have fetched the leave
+            if device.take_removed() {
+                return StackStopped::Left;
+            }
             let parent_link_failed = matches!(
                 device.nlme().take_nwk_status_indication(),
                 Some(indication) if indication.status == NetworkStatusCode::ParentLinkFailure
@@ -421,15 +431,17 @@ where
                 rejoin_requested
             );
             let network = config.network();
-            let confirm = device
+            match device
                 .rejoin(
                     network.extended_pan_id,
                     network.channels.clone(),
                     network.scan_duration,
                 )
-                .await?;
-            if confirm.status != NlmeJoinStatus::Success {
-                return Ok(confirm);
+                .await
+            {
+                Ok(confirm) if confirm.status == NlmeJoinStatus::Success => (),
+                Ok(confirm) => return StackStopped::Rejoin(confirm.status),
+                Err(e) => return StackStopped::Error(e),
             }
         }
     }
@@ -502,7 +514,22 @@ mod tests {
     use zigbee_core::CurrentPowerSourceLevel;
     use zigbee_core::LogicalType;
     use zigbee_core::PowerSource;
+    use zigbee_core::nwk::frame::CommandFrame as NwkCommandFrame;
+    use zigbee_core::nwk::frame::DataFrame as NwkDataFrame;
+    use zigbee_core::nwk::frame::Frame as NwkFrame;
+    use zigbee_core::nwk::frame::command::Command;
+    use zigbee_core::nwk::frame::command::leave::CommandOptions as LeaveCommandOptions;
+    use zigbee_core::nwk::frame::command::leave::Leave;
+    use zigbee_core::nwk::frame::frame_control::DiscoverRoute;
+    use zigbee_core::nwk::frame::frame_control::FrameControl as NwkFrameControl;
+    use zigbee_core::nwk::frame::frame_control::FrameType as NwkFrameType;
+    use zigbee_core::nwk::frame::header::Header as NwkHeader;
     use zigbee_core::nwk::nib::CapabilityInformation;
+    use zigbee_core::nwk::nib::DeviceType;
+    use zigbee_core::nwk::nib::NetworkSecurityMaterialDescriptor;
+    use zigbee_core::nwk::nib::NwkNeighbor;
+    use zigbee_core::nwk::nib::relationship;
+    use zigbee_core::security::SecurityContext;
     use zigbee_core::zdo::ClusterReply;
     use zigbee_core::zdo::ClusterRequest;
     use zigbee_core::zdo::config::DiscoveryType;
@@ -515,7 +542,9 @@ mod tests {
     use zigbee_mac::mlme::MacError;
     use zigbee_mac::mlme::ScanResult;
     use zigbee_mac::mlme::ScanType;
+    use zigbee_types::ByteArray;
     use zigbee_types::IeeeAddress;
+    use zigbee_types::StorageVec;
 
     use crate::config::DeviceConfig;
     use crate::config::NetworkConfig;
@@ -554,6 +583,10 @@ mod tests {
     #[derive(Default)]
     struct SilentMac {
         scanned: RefCell<Vec<core::ops::Range<u8>>>,
+        // the frame the parent holds for this device; with one, the parent is
+        // there and acknowledges
+        buffered: RefCell<Option<Vec<u8>>>,
+        parent_acknowledges: bool,
     }
 
     impl Mlme for &SilentMac {
@@ -588,9 +621,11 @@ mod tests {
         async fn poll_data(
             &self,
             _coord_address: Address,
-            _buf: &mut [u8],
+            buf: &mut [u8],
         ) -> Result<(usize, u8), MacError> {
-            Err(MacError::NoAck)
+            let frame = self.buffered.borrow_mut().take().ok_or(MacError::NoAck)?;
+            buf[..frame.len()].copy_from_slice(&frame);
+            Ok((frame.len(), 200))
         }
 
         async fn receive(&self, _buf: &mut [u8]) -> Result<(usize, u8), MacError> {
@@ -598,7 +633,11 @@ mod tests {
         }
 
         async fn transmit_data(&self, _dest: Address, _payload: &[u8]) -> Result<(), MacError> {
-            Err(MacError::NoAck)
+            if self.parent_acknowledges {
+                Ok(())
+            } else {
+                Err(MacError::NoAck)
+            }
         }
 
         fn random_u32(&self) -> u32 {
@@ -720,5 +759,149 @@ mod tests {
         block_on(stack(&mac, false).commission(&mut NoDelay)).unwrap();
 
         assert_eq!(nib::get_ref().network_address(), 0xffff);
+    }
+
+    /// Give the joined information base a network key and the coordinator as
+    /// parent, and return the frame `payload` makes when that parent sends it.
+    fn frame_from_parent(frame_type: NwkFrameType, payload: FromParent) -> Vec<u8> {
+        let nib = nib::get_ref();
+        let mut keys = StorageVec::new();
+        keys.push(NetworkSecurityMaterialDescriptor {
+            key_seq_number: 0,
+            key: ByteArray([0x42; 16]),
+            network_key_type: 0,
+        })
+        .unwrap();
+        nib.update_security_material_set(|value| *value = keys);
+        nib.update_incoming_frame_counters(|value| value.clear());
+        let mut neighbors = StorageVec::new();
+        neighbors
+            .push(NwkNeighbor {
+                extended_address: IeeeAddress(0),
+                network_address: ShortAddress(0),
+                device_type: DeviceType::Coordinator,
+                rx_on_when_idle: true,
+                end_device_configuration: 0,
+                relationship: relationship::PARENT,
+                lqi: 200,
+                outgoing_cost: 0,
+                age: 0,
+                keepalive_received: false,
+                extended_pan_id: IeeeAddress(NETWORK),
+                logical_channel: 11,
+                depth: 0,
+                permit_joining: false,
+                potential_parent: 1,
+                router_capacity: true,
+                end_device_capacity: true,
+                update_id: 0,
+                pan_id: 0xaaaa,
+            })
+            .unwrap();
+        nib.update_neighbor_table(|value| *value = neighbors);
+
+        let header = NwkHeader {
+            frame_control: NwkFrameControl(0)
+                .set_frame_type(frame_type)
+                .set_protocol_version(2)
+                .set_discover_route(DiscoverRoute::Suppress)
+                .set_security_flag(true)
+                .set_source_ieee_flag(true),
+            destination: ShortAddress(OUR_ADDRESS),
+            source: ShortAddress(0),
+            radius: 1,
+            sequence_number: 0,
+            destination_ieee: None,
+            source_ieee: Some(*nib.ieee_address()),
+            multicast_control: None,
+            source_route_subframe: None,
+        };
+        let frame = match payload {
+            FromParent::Command(command) => {
+                NwkFrame::NwkCommand(NwkCommandFrame { header, command })
+            }
+            FromParent::Data(payload) => NwkFrame::Data(NwkDataFrame { header, payload }),
+        };
+        let mut buf = std::vec![0u8; 128];
+        let len = SecurityContext::get()
+            .encrypt_nwk_frame_in_place(frame, &mut buf)
+            .unwrap();
+        buf.truncate(len);
+        buf
+    }
+
+    enum FromParent {
+        Command(Command<'static>),
+        Data(&'static [u8]),
+    }
+
+    fn leave_request() -> Vec<u8> {
+        frame_from_parent(
+            NwkFrameType::NwkCommand,
+            FromParent::Command(Command::Leave(Leave {
+                command_options: LeaveCommandOptions(0).set_request(true),
+            })),
+        )
+    }
+
+    // an APS data frame carrying Mgmt_Leave_req (2.4.3.3.5) with these options
+    fn mgmt_leave_request(asdu: &'static [u8; 18]) -> Vec<u8> {
+        frame_from_parent(NwkFrameType::Data, FromParent::Data(asdu))
+    }
+
+    #[test]
+    fn a_leave_request_from_the_parent_stops_the_stack() {
+        let _guard = joined_information_base(NETWORK);
+        let mac = SilentMac {
+            parent_acknowledges: true,
+            ..SilentMac::default()
+        };
+        let stack = stack(&mac, false);
+        *mac.buffered.borrow_mut() = Some(leave_request());
+
+        let stopped = block_on(stack.link_maintenance(&mut NoDelay));
+
+        assert!(matches!(stopped, StackStopped::Left));
+        assert_eq!(nib::get_ref().network_address(), 0xffff);
+    }
+
+    #[test]
+    fn a_management_leave_request_stops_the_stack() {
+        let _guard = joined_information_base(NETWORK);
+        let mac = SilentMac {
+            parent_acknowledges: true,
+            ..SilentMac::default()
+        };
+        let stack = stack(&mac, false);
+        *mac.buffered.borrow_mut() = Some(mgmt_leave_request(&[
+            0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x00, 0x01, // APS header, endpoint 0
+            0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, // sequence, this device, no rejoin
+        ]));
+
+        let stopped = block_on(stack.link_maintenance(&mut NoDelay));
+
+        assert!(matches!(stopped, StackStopped::Left));
+        assert_eq!(nib::get_ref().network_address(), 0xffff);
+    }
+
+    #[test]
+    fn a_management_leave_with_rejoin_tries_to_get_back() {
+        let _guard = joined_information_base(NETWORK);
+        let mac = SilentMac {
+            parent_acknowledges: true,
+            ..SilentMac::default()
+        };
+        let stack = stack(&mac, false);
+        *mac.buffered.borrow_mut() = Some(mgmt_leave_request(&[
+            0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x00, 0x01, // APS header, endpoint 0
+            0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, // sequence, this device, rejoin
+        ]));
+
+        let stopped = block_on(stack.link_maintenance(&mut NoDelay));
+
+        // nobody answers the rejoin here; what counts is that it was tried and
+        // that the network is still known
+        assert!(matches!(stopped, StackStopped::Rejoin(_)));
+        assert_eq!(nib::get_ref().network_address(), OUR_ADDRESS);
     }
 }
