@@ -226,7 +226,12 @@ where
     /// Runs the BDB initialization procedure first (7.1): a device that is
     /// still on a network rejoins it, keeping its keys. If that fails, the
     /// remembered network is forgotten and network steering commissions the
-    /// device from scratch (BDB 8.2).
+    /// device from scratch (BDB 8.2) — unless
+    /// [`NetworkConfig::forget_on_failed_rejoin`] is off, which looks for the
+    /// remembered network on every configured channel instead and otherwise
+    /// returns [`Commissioned::Failed`] with the network kept.
+    ///
+    /// [`NetworkConfig::forget_on_failed_rejoin`]: crate::NetworkConfig::forget_on_failed_rejoin
     ///
     /// A remembered network whose extended PAN id is not the configured one is
     /// forgotten before the rejoin, so changing the configured network takes
@@ -244,9 +249,15 @@ where
         // the information base outlives a firmware update, so a device that
         // joined under an earlier configuration would keep rejoining that
         // network and silently ignore the new one
-        let configured_epid = config.network().extended_pan_id.0;
+        let network = config.network();
+        let configured_epid = network.extended_pan_id.0;
         let remembered_epid = *nib::get_ref().extended_panid();
-        if on_a_network && !epid_matches(configured_epid, remembered_epid) {
+        // a leave with the rejoin flag zeroes the remembered identifier
+        // (3.6.1.10.1) without ending the membership, so a device that keeps
+        // its network does not take a missing identifier for another network
+        let left_to_rejoin =
+            !network.forget_on_failed_rejoin && remembered_epid == ANY_EXTENDED_PAN_ID;
+        if on_a_network && !left_to_rejoin && !epid_matches(configured_epid, remembered_epid) {
             defmt_or_log::warn!(
                 "[APP] joined network epid={:#018x} is not the configured \
                  {:#018x}, forgetting it and commissioning again",
@@ -259,6 +270,26 @@ where
         match bdb.start_initialization_procedure(device, delay).await? {
             Some(confirm) if confirm.status == NlmeJoinStatus::Success => {
                 return Ok(Commissioned::Rejoined(confirm));
+            }
+            // the remembered parent is gone, but the network may be back on
+            // another channel or router (3.6.1.4.2)
+            Some(confirm) if !network.forget_on_failed_rejoin => {
+                defmt_or_log::warn!(
+                    "[APP] rejoin failed ({:?}), looking for the network",
+                    confirm.status
+                );
+                let confirm = device
+                    .rejoin(
+                        network.extended_pan_id,
+                        network.channels.clone(),
+                        network.scan_duration,
+                    )
+                    .await?;
+                return Ok(if confirm.status == NlmeJoinStatus::Success {
+                    Commissioned::Rejoined(confirm)
+                } else {
+                    Commissioned::Failed(confirm.status)
+                });
             }
             // on a network but unable to rejoin: the stale address and keys would
             // make NLME-JOIN refuse to re-associate, so drop them first
@@ -273,7 +304,6 @@ where
             None => (),
         }
 
-        let network = config.network();
         let confirm = bdb
             .network_steering(
                 device,
@@ -462,6 +492,35 @@ where
 
 #[cfg(test)]
 mod tests {
+    use core::cell::RefCell;
+    use std::sync::Mutex;
+    use std::sync::MutexGuard;
+    use std::sync::Once;
+    use std::vec::Vec;
+
+    use zigbee_core::CurrentPowerMode;
+    use zigbee_core::CurrentPowerSourceLevel;
+    use zigbee_core::LogicalType;
+    use zigbee_core::PowerSource;
+    use zigbee_core::nwk::nib::CapabilityInformation;
+    use zigbee_core::zdo::ClusterReply;
+    use zigbee_core::zdo::ClusterRequest;
+    use zigbee_core::zdo::config::DiscoveryType;
+    use zigbee_core::zdo::descriptor::DeviceDescriptorConfig;
+    use zigbee_core::zdo::descriptor::NodeDescriptorConfig;
+    use zigbee_core::zdo::descriptor::PowerDescriptorConfig;
+    use zigbee_mac::Address;
+    use zigbee_mac::mlme::AssociationResponse;
+    use zigbee_mac::mlme::MacConfig;
+    use zigbee_mac::mlme::MacError;
+    use zigbee_mac::mlme::ScanResult;
+    use zigbee_mac::mlme::ScanType;
+    use zigbee_types::IeeeAddress;
+
+    use crate::config::DeviceConfig;
+    use crate::config::NetworkConfig;
+    use crate::config::TimingConfig;
+
     use super::*;
 
     const NETWORK: u64 = 0x00124b002a9a7166;
@@ -484,5 +543,182 @@ mod tests {
     #[test]
     fn a_remembered_network_without_an_identifier_does_not_match() {
         assert!(!epid_matches(NETWORK, ANY_EXTENDED_PAN_ID));
+    }
+
+    const OUR_ADDRESS: u16 = 0x1234;
+
+    // the information bases are process-wide singletons
+    static INFORMATION_BASE: Mutex<()> = Mutex::new(());
+
+    /// A radio nobody answers, recording the channels it was asked to scan.
+    #[derive(Default)]
+    struct SilentMac {
+        scanned: RefCell<Vec<core::ops::Range<u8>>>,
+    }
+
+    impl Mlme for &SilentMac {
+        fn ieee_address(&self) -> IeeeAddress {
+            IeeeAddress(0xa4c1_0000_0000_0001)
+        }
+
+        async fn configure(&self, _config: MacConfig) {}
+
+        async fn scan_network(
+            &self,
+            ty: ScanType,
+            channels: core::ops::Range<u8>,
+            _duration: u8,
+        ) -> Result<ScanResult, MacError> {
+            self.scanned.borrow_mut().push(channels);
+            Ok(ScanResult {
+                scan_type: ty,
+                pan_descriptor: Default::default(),
+            })
+        }
+
+        async fn associate(
+            &self,
+            _channel: u8,
+            _dest: Address,
+            _capabilities: zigbee_mac::CapabilityInformation,
+        ) -> Result<AssociationResponse, MacError> {
+            Err(MacError::NoAck)
+        }
+
+        async fn poll_data(
+            &self,
+            _coord_address: Address,
+            _buf: &mut [u8],
+        ) -> Result<(usize, u8), MacError> {
+            Err(MacError::NoAck)
+        }
+
+        async fn receive(&self, _buf: &mut [u8]) -> Result<(usize, u8), MacError> {
+            core::future::pending().await
+        }
+
+        async fn transmit_data(&self, _dest: Address, _payload: &[u8]) -> Result<(), MacError> {
+            Err(MacError::NoAck)
+        }
+
+        fn random_u32(&self) -> u32 {
+            0
+        }
+    }
+
+    struct NoClusters;
+
+    impl ClusterRequestHandler for NoClusters {
+        fn handle(&self, _request: &ClusterRequest<'_>, _out: &mut [u8]) -> Option<ClusterReply> {
+            None
+        }
+    }
+
+    struct NoDelay;
+
+    impl DelayNs for NoDelay {
+        async fn delay_ns(&mut self, _ns: u32) {}
+    }
+
+    /// An end device holding the address and identifier of a joined network.
+    fn joined_information_base(extended_pan_id: u64) -> MutexGuard<'static, ()> {
+        static INIT: Once = Once::new();
+        let guard = INFORMATION_BASE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        INIT.call_once(|| {
+            nib::init();
+            zigbee_core::aps::aib::init();
+        });
+        let nib = nib::get_ref();
+        nib.update_network_address(|value| *value = OUR_ADDRESS);
+        nib.update_extended_panid(|value| *value = extended_pan_id);
+        guard
+    }
+
+    fn stack(
+        mac: &SilentMac,
+        forget_on_failed_rejoin: bool,
+    ) -> Stack<'static, &SilentMac, NoClusters> {
+        let config = StackConfig::new(
+            NetworkConfig {
+                extended_pan_id: IeeeAddress(NETWORK),
+                channels: 11..27,
+                scan_duration: 3,
+                forget_on_failed_rejoin,
+            },
+            DeviceConfig {
+                logical_type: LogicalType::EndDevice,
+                capability_information: CapabilityInformation(0x80),
+                discovery_type: DiscoveryType::default(),
+                tc_link_key_exchange: true,
+            },
+            TimingConfig::default(),
+            DeviceDescriptorConfig {
+                node: NodeDescriptorConfig::default(),
+                power: PowerDescriptorConfig {
+                    current_power_mode: CurrentPowerMode::Synchronized,
+                    available_power_sources: &[PowerSource::DisposableBattery],
+                    current_power_source: PowerSource::DisposableBattery,
+                    current_power_source_level: CurrentPowerSourceLevel::Full,
+                },
+                endpoints: &[],
+            },
+        );
+        Stack::new(mac, config, NoClusters, NoStorage)
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match pin!(future).poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("the future is still waiting"),
+        }
+    }
+
+    #[test]
+    fn a_failed_rejoin_forgets_the_network_by_default() {
+        let _guard = joined_information_base(NETWORK);
+        let mac = SilentMac::default();
+
+        let outcome = block_on(stack(&mac, true).commission(&mut NoDelay)).unwrap();
+
+        assert!(matches!(outcome, Commissioned::Failed(_)));
+        assert_eq!(nib::get_ref().network_address(), 0xffff);
+    }
+
+    #[test]
+    fn a_failed_rejoin_can_keep_the_network_and_looks_on_every_channel() {
+        let _guard = joined_information_base(NETWORK);
+        let mac = SilentMac::default();
+
+        let outcome = block_on(stack(&mac, false).commission(&mut NoDelay)).unwrap();
+
+        assert!(matches!(outcome, Commissioned::Failed(_)));
+        assert_eq!(nib::get_ref().network_address(), OUR_ADDRESS);
+        assert_eq!(*nib::get_ref().extended_panid(), NETWORK);
+        assert!(!mac.scanned.borrow().is_empty());
+        assert!(mac.scanned.borrow().iter().all(|range| *range == (11..27)));
+    }
+
+    // 3.6.1.10.1: a leave with the rejoin flag zeroes the identifier only
+    #[test]
+    fn a_kept_network_survives_a_leave_that_zeroed_its_identifier() {
+        let _guard = joined_information_base(ANY_EXTENDED_PAN_ID);
+        let mac = SilentMac::default();
+
+        block_on(stack(&mac, false).commission(&mut NoDelay)).unwrap();
+
+        assert_eq!(nib::get_ref().network_address(), OUR_ADDRESS);
+    }
+
+    #[test]
+    fn a_kept_network_still_gives_way_to_another_configured_one() {
+        let _guard = joined_information_base(NETWORK + 1);
+        let mac = SilentMac::default();
+
+        block_on(stack(&mac, false).commission(&mut NoDelay)).unwrap();
+
+        assert_eq!(nib::get_ref().network_address(), 0xffff);
     }
 }

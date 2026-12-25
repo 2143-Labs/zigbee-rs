@@ -21,6 +21,15 @@ pub struct NetworkConfig {
     pub channels: core::ops::Range<u8>,
     /// Scan duration exponent used for those scans.
     pub scan_duration: u8,
+    /// Whether a device that cannot rejoin its network at startup forgets that
+    /// network and steers onto a new one (BDB 8.2).
+    ///
+    /// Set to `false` for a device that must outlive an outage of its
+    /// coordinator: after a failed rejoin it looks for the network on all of
+    /// `channels`, and if that fails too, commissioning ends with the network
+    /// and its keys kept, so a later attempt can still get back on without
+    /// permit join.
+    pub forget_on_failed_rejoin: bool,
 }
 
 /// What this device is on that network.
