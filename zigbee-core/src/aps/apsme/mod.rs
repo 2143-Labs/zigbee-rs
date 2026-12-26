@@ -67,6 +67,7 @@ use super::types::SrcAddrMode;
 use super::types::SrcEndpoint;
 use super::types::TxOptions;
 use crate::aps::APS_DUPLICATE_REJECTION_TABLE_SIZE;
+use crate::aps::APS_DUPLICATE_TIMEOUT_MS;
 use crate::aps::APS_MAX_PENDING_ACKS;
 use crate::aps::APSC_ACK_WAIT_DURATION_MS;
 use crate::aps::APSC_MAX_FRAME_RETRIES;
@@ -127,24 +128,52 @@ struct PendingAck {
     acked: SingleWaiterEvent,
 }
 
+struct DuplicateEntry {
+    source: u16,
+    counter: u8,
+    remaining_ms: u32,
+}
+
 // duplicate rejection table (2.2.8.4.2), keyed on source address and APS
-// counter; without a clock the spec's "timing information" degrades to
-// insertion-order eviction: an entry is remembered until the ring wraps
+// counter; an entry is remembered until `age` has counted down its time or the
+// ring wraps. Without a clock of its own the table relies on the receive loop
+// to report the time that passed; if nothing does, only the ring evicts
 #[derive(Default)]
 struct DuplicateTable {
-    entries: [Option<(u16, u8)>; APS_DUPLICATE_REJECTION_TABLE_SIZE],
+    entries: [Option<DuplicateEntry>; APS_DUPLICATE_REJECTION_TABLE_SIZE],
     next: usize,
 }
 
 impl DuplicateTable {
     // records the frame and reports whether it was seen before
     fn seen(&mut self, source: u16, counter: u8) -> bool {
-        if self.entries.contains(&Some((source, counter))) {
+        if self
+            .entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.source == source && entry.counter == counter)
+        {
             return true;
         }
-        self.entries[self.next] = Some((source, counter));
+        self.entries[self.next] = Some(DuplicateEntry {
+            source,
+            counter,
+            remaining_ms: APS_DUPLICATE_TIMEOUT_MS,
+        });
         self.next = (self.next + 1) % APS_DUPLICATE_REJECTION_TABLE_SIZE;
         false
+    }
+
+    // forgets the entries whose time has run out
+    fn age(&mut self, elapsed_ms: u32) {
+        for slot in &mut self.entries {
+            if let Some(entry) = slot {
+                entry.remaining_ms = entry.remaining_ms.saturating_sub(elapsed_ms);
+                if entry.remaining_ms == 0 {
+                    *slot = None;
+                }
+            }
+        }
     }
 }
 
@@ -182,6 +211,11 @@ impl Apsme {
             tc_key_received: Signal::new(),
             tc_key_verified: Signal::new(),
         }
+    }
+
+    // count down the time received frames are remembered for (2.2.8.4.2)
+    pub(crate) fn age_duplicates(&self, elapsed_ms: u32) {
+        self.duplicates.lock().age(elapsed_ms);
     }
 
     // arm the TC link key exchange: clear stale events from a previous
@@ -1041,6 +1075,44 @@ mod tests {
         for counter in 0..APS_DUPLICATE_REJECTION_TABLE_SIZE as u8 {
             assert!(!table.seen(0x1234, 100 + counter));
         }
+        assert!(!table.seen(0x1234, 7));
+    }
+
+    #[test]
+    fn duplicate_table_forgets_a_frame_after_the_timeout() {
+        let mut table = DuplicateTable::default();
+        assert!(!table.seen(0x1234, 7));
+
+        table.age(APS_DUPLICATE_TIMEOUT_MS - 1);
+        assert!(table.seen(0x1234, 7));
+
+        // the same counter is a new frame now, and is remembered again
+        table.age(1);
+        assert!(!table.seen(0x1234, 7));
+        assert!(table.seen(0x1234, 7));
+    }
+
+    #[test]
+    fn duplicate_table_repeat_does_not_extend_the_timeout() {
+        let mut table = DuplicateTable::default();
+        assert!(!table.seen(0x1234, 7));
+
+        table.age(10_000);
+        assert!(table.seen(0x1234, 7));
+
+        table.age(APS_DUPLICATE_TIMEOUT_MS - 10_000);
+        assert!(!table.seen(0x1234, 7));
+    }
+
+    #[test]
+    fn duplicate_table_ages_every_entry_on_its_own() {
+        let mut table = DuplicateTable::default();
+        assert!(!table.seen(0x1234, 7));
+        table.age(10_000);
+        assert!(!table.seen(0x1234, 8));
+
+        table.age(APS_DUPLICATE_TIMEOUT_MS - 10_000);
+        assert!(table.seen(0x1234, 8));
         assert!(!table.seen(0x1234, 7));
     }
 
