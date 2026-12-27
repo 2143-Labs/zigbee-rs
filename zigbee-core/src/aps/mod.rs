@@ -19,6 +19,15 @@ pub(crate) const APSC_ACK_WAIT_DURATION_MS: u32 = 1600;
 /// least `apscMinDuplicateRejectionTableSize` = 1.
 pub(crate) const APS_DUPLICATE_REJECTION_TABLE_SIZE: usize = 8;
 
+/// How long a frame is remembered for duplicate rejection (2.2.8.4.2).
+///
+/// A sender repeats a frame for at most
+/// `APSC_ACK_WAIT_DURATION_MS * (1 + APSC_MAX_FRAME_RETRIES)` = 6.4 s, and a
+/// parent may hold it for a sleeping child for another 7.68 s
+/// (`macTransactionPersistenceTime`). Beyond that, the same counter is a new
+/// frame, for example from a sender that restarted.
+pub(crate) const APS_DUPLICATE_TIMEOUT_MS: u32 = 15_000;
+
 /// Concurrently outstanding acknowledged transmissions.
 pub(crate) const APS_MAX_PENDING_ACKS: usize = 2;
 

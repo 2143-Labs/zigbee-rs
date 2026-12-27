@@ -740,6 +740,15 @@ impl<M: Mlme> ZigbeeDevice<M> {
         self.mark_joined(true);
     }
 
+    /// Report that `elapsed_ms` have passed, so that received frames are
+    /// forgotten for duplicate rejection once their time is up (2.2.8.4.2).
+    ///
+    /// The device has no clock of its own: a receive loop that never calls this
+    /// remembers a frame until newer ones push it out.
+    pub fn age_duplicates(&self, elapsed_ms: u32) {
+        self.apsme.age_duplicates(elapsed_ms);
+    }
+
     /// Arm the TC link key exchange (BDB 10.2.5): key-transport commands
     /// are honored and stale progress events are cleared. Disarm with
     /// [`Self::end_tc_link_key_exchange`] when the exchange concludes.

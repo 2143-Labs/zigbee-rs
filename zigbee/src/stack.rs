@@ -393,7 +393,11 @@ where
                 }
                 Err(e) => defmt_or_log::debug!("[APP] rx dispatch error: {:?}", e),
             }
-            delay.delay_ms(self.poll_interval_ms()).await;
+            // the time spent polling is not counted, so a frame is remembered
+            // for slightly longer than its timeout, never shorter
+            let interval = self.poll_interval_ms();
+            delay.delay_ms(interval).await;
+            device.age_duplicates(interval);
         }
     }
 
