@@ -90,12 +90,36 @@ pub trait Mlme {
     /// Returns `Ok((bytes_written, lqi))` for the received frame's payload.
     async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError>;
 
+    /// Signal strength, in dBm, of the data frame most recently returned by
+    /// [`Self::receive`] or [`Self::poll_data`].
+    ///
+    /// Frames that are not returned to the caller — acknowledgements, beacons,
+    /// commands, or data frames filtered out on the way — do not update it.
+    /// `None` until a data frame has been returned, and always `None` in
+    /// implementations that do not measure it.
+    fn last_rssi(&self) -> Option<i8> {
+        None
+    }
+
     /// Transmit a MAC data frame carrying the given NWK-layer payload.
     ///
     /// The implementation constructs the MAC header (frame control,
     /// sequence number, addressing) and appends `payload` as the MAC
     /// service data unit.
     async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError>;
+
+    /// How many times the most recent data frame passed to
+    /// [`Self::transmit_data`] was sent.
+    ///
+    /// `1` means the first attempt succeeded. Retransmissions made by the MAC
+    /// implementation are counted; where the radio hardware retries on its own
+    /// without reporting how often, only the attempts the driver knows about
+    /// are counted. A frame sent without requesting an acknowledgement counts
+    /// `1`. `None` until a data frame has been sent, and always `None` in
+    /// implementations that do not report it.
+    fn last_tries(&self) -> Option<u8> {
+        None
+    }
 
     /// Returns a 32-bit random value from the MAC-layer RNG.
     /// This value is not guaranteed cryptographic
