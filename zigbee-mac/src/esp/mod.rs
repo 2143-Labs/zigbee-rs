@@ -1,6 +1,9 @@
 use alloc::vec::Vec;
 
 use byte::BytesExt;
+use core::sync::atomic::AtomicI16;
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::Ordering;
 use embassy_futures::select::Either;
 use embassy_futures::select::select;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -51,6 +54,10 @@ const POLL_DATA_RETRIES: u8 = 5;
 
 const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 
+// stored in `EspMlme::last_rssi` until the first data frame is returned; i16 has
+// values outside i8's range so it cannot be mistaken for a real RSSI
+const RSSI_UNKNOWN: i16 = i16::MIN;
+
 /// `esp-radio` [`Mlme`] implementation
 ///
 /// The radio is a single shared resource: the inner state is held behind an
@@ -60,6 +67,10 @@ const RADIO_LOCK_TIMEOUT_MS: u64 = 5_000;
 pub struct EspMlme<'a> {
     inner: FairMutex<CriticalSectionRawMutex, EspMlmeInner<'a>>,
     ieee_address: u64,
+    // last data frame's facts, in atomics so they can be read without the lock
+    last_rssi: AtomicI16,
+    // 0 until the first data frame is sent, then 1..=1+A_MAX_FRAME_RETRIES
+    last_tries: AtomicU8,
 }
 
 impl<'a> EspMlme<'a> {
@@ -74,6 +85,8 @@ impl<'a> EspMlme<'a> {
         Self {
             inner: FairMutex::new(inner),
             ieee_address,
+            last_rssi: AtomicI16::new(RSSI_UNKNOWN),
+            last_tries: AtomicU8::new(0),
         }
     }
 
@@ -107,7 +120,7 @@ impl<'a> EspMlme<'a> {
             // wait for the next frame
             {
                 let mut inner = self.lock().await?;
-                if let Some(received) = inner.try_drain(buf)? {
+                if let Some(received) = inner.try_drain(buf, &self.last_rssi)? {
                     return Ok(received);
                 }
             }
@@ -130,18 +143,27 @@ impl EspMlmeInner<'_> {
     // retransmits up to aMaxFrameRetries times if unacknowledged (IEEE 802.15.4
     // 7.5.6.4); returns MacError::NoAck if every attempt goes unacknowledged
     async fn transmit_acked(&mut self, frame: &[u8]) -> Result<(), MacError> {
+        self.transmit_acked_counted(frame).await.1
+    }
+
+    // as `transmit_acked`, also reporting how many attempts were made; the
+    // radio reports each attempt as done or failed and does not retransmit on
+    // its own, so this is the full count
+    async fn transmit_acked_counted(&mut self, frame: &[u8]) -> (u8, Result<(), MacError>) {
+        let mut tries = 0u8;
         for _ in 0..=A_MAX_FRAME_RETRIES {
+            tries += 1;
             match self.driver.transmit(frame).await {
-                Ok(()) if self.driver.last_tx_acked() => return Ok(()),
+                Ok(()) if self.driver.last_tx_acked() => return (tries, Ok(())),
                 Ok(()) => {}
                 // no ack / channel busy: retransmit (7.5.6.4)
                 Err(MacError::TxFailed) => {}
                 // a lost radio interrupt: retry rather than wedge the caller
                 Err(MacError::TxTimeout) => defmt_or_log::warn!("[MLME] tx-done timeout, retrying"),
-                Err(e) => return Err(e),
+                Err(e) => return (tries, Err(e)),
             }
         }
-        Err(MacError::NoAck)
+        (tries, Err(MacError::NoAck))
     }
 
     fn flush(&mut self) {
@@ -168,9 +190,13 @@ impl EspMlmeInner<'_> {
         }
     }
 
-    fn try_drain(&mut self, buf: &mut [u8]) -> Result<Option<(usize, u8)>, MacError> {
+    fn try_drain(
+        &mut self,
+        buf: &mut [u8],
+        last_rssi: &AtomicI16,
+    ) -> Result<Option<(usize, u8)>, MacError> {
         while let Some(result) = self.poll_frame() {
-            if let Some(received) = copy_data_payload(result?, buf) {
+            if let Some(received) = copy_data_payload(result?, buf, last_rssi) {
                 return Ok(Some(received));
             }
         }
@@ -361,7 +387,11 @@ impl EspMlmeInner<'_> {
 
     // an indirect (poll) response is always a unicast, so ambient broadcasts
     // never shadow it
-    fn take_unicast_data(&mut self, buf: &mut [u8]) -> Result<Option<(usize, u8)>, MacError> {
+    fn take_unicast_data(
+        &mut self,
+        buf: &mut [u8],
+        last_rssi: &AtomicI16,
+    ) -> Result<Option<(usize, u8)>, MacError> {
         while let Some(result) = self.poll_frame() {
             let received = result?;
             if matches!(
@@ -370,7 +400,7 @@ impl EspMlmeInner<'_> {
             ) {
                 continue;
             }
-            if let Some(data) = copy_data_payload(received, buf) {
+            if let Some(data) = copy_data_payload(received, buf, last_rssi) {
                 return Ok(Some(data));
             }
         }
@@ -384,12 +414,13 @@ impl EspMlmeInner<'_> {
         &mut self,
         timeout_us: u64,
         buf: &mut [u8],
+        last_rssi: &AtomicI16,
     ) -> Result<Option<(usize, u8)>, MacError> {
         let timeout = Timer::after_micros(timeout_us);
         let receive = async {
             loop {
                 Timer::after_micros(4000).await;
-                if let Some(data) = self.take_unicast_data(buf)? {
+                if let Some(data) = self.take_unicast_data(buf, last_rssi)? {
                     return Ok::<_, MacError>(Some(data));
                 }
             }
@@ -436,7 +467,11 @@ impl EspMlmeInner<'_> {
 }
 
 // non-data frames (commands, beacons, acks) yield None
-fn copy_data_payload(received: ReceivedFrame, buf: &mut [u8]) -> Option<(usize, u8)> {
+fn copy_data_payload(
+    received: ReceivedFrame,
+    buf: &mut [u8],
+    last_rssi: &AtomicI16,
+) -> Option<(usize, u8)> {
     let ReceivedFrame {
         frame:
             Frame {
@@ -444,12 +479,14 @@ fn copy_data_payload(received: ReceivedFrame, buf: &mut [u8]) -> Option<(usize, 
                 payload,
                 ..
             },
+        rssi,
         lqi,
         ..
     } = received
     else {
         return None;
     };
+    last_rssi.store(rssi as i16, Ordering::Relaxed);
     let len = payload.len().min(buf.len());
     buf[..len].copy_from_slice(&payload[..len]);
     Some((len, lqi))
@@ -591,10 +628,11 @@ impl EspMlmeInner<'_> {
         &mut self,
         coord_address: Address,
         buf: &mut [u8],
+        last_rssi: &AtomicI16,
     ) -> Result<(usize, u8), MacError> {
         // a response elicited by an earlier poll may have landed after its
         // listen window closed; deliver it instead of flushing it away
-        if let Some((len, lqi)) = self.take_unicast_data(buf)? {
+        if let Some((len, lqi)) = self.take_unicast_data(buf, last_rssi)? {
             defmt_or_log::trace!("[MLME-POLL] rx buffered data len={}", len);
             return Ok((len, lqi));
         }
@@ -613,7 +651,7 @@ impl EspMlmeInner<'_> {
             // arm RX for the indirect response (~2-3ms after the poll ack);
             // start_receive is a no-op if already receiving
             self.driver.start_receive();
-            if let Some((len, lqi)) = self.recv_data_response(timeout_us, buf).await? {
+            if let Some((len, lqi)) = self.recv_data_response(timeout_us, buf, last_rssi).await? {
                 defmt_or_log::trace!("[MLME-POLL] rx data len={}", len);
                 return Ok((len, lqi));
             }
@@ -630,7 +668,12 @@ impl EspMlmeInner<'_> {
         }
     }
 
-    async fn transmit_data(&mut self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
+    async fn transmit_data(
+        &mut self,
+        dest: Address,
+        payload: &[u8],
+        last_tries: &AtomicU8,
+    ) -> Result<(), MacError> {
         let seq = self.sequence_number();
 
         // NWK broadcast addresses (0xfff8-0xffff) map to the MAC broadcast
@@ -680,9 +723,12 @@ impl EspMlmeInner<'_> {
         // not drop a ZDO/APS response — the coordinator treats the silence as
         // an interview failure
         if is_broadcast {
+            last_tries.store(1, Ordering::Relaxed);
             self.driver.transmit(&frame_buf[..total_len]).await?;
         } else {
-            self.transmit_acked(&frame_buf[..total_len]).await?;
+            let (tries, result) = self.transmit_acked_counted(&frame_buf[..total_len]).await;
+            last_tries.store(tries, Ordering::Relaxed);
+            result?;
         }
         defmt_or_log::trace!("[MLME] tx data, len={}", total_len);
 
@@ -756,7 +802,17 @@ impl Mlme for EspMlme<'_> {
         coord_address: Address,
         buf: &mut [u8],
     ) -> Result<(usize, u8), MacError> {
-        self.lock().await?.poll_data(coord_address, buf).await
+        self.lock()
+            .await?
+            .poll_data(coord_address, buf, &self.last_rssi)
+            .await
+    }
+
+    /// RSSI in dBm of the data frame handed up by the most recent `receive`
+    /// or `poll_data`; non-data frames and frames filtered out never update it.
+    fn last_rssi(&self) -> Option<i8> {
+        let rssi = self.last_rssi.load(Ordering::Relaxed);
+        (rssi != RSSI_UNKNOWN).then_some(rssi as i8)
     }
 
     async fn receive(&self, buf: &mut [u8]) -> Result<(usize, u8), MacError> {
@@ -770,7 +826,21 @@ impl Mlme for EspMlme<'_> {
     }
 
     async fn transmit_data(&self, dest: Address, payload: &[u8]) -> Result<(), MacError> {
-        self.lock().await?.transmit_data(dest, payload).await
+        self.lock()
+            .await?
+            .transmit_data(dest, payload, &self.last_tries)
+            .await
+    }
+
+    /// On this backend every retransmission is the driver's own
+    /// (`transmit_acked` retries up to `aMaxFrameRetries` times): the radio
+    /// reports each transmission's success or failure and does not retry by
+    /// itself, so the count is complete. A broadcast frame counts `1`.
+    fn last_tries(&self) -> Option<u8> {
+        match self.last_tries.load(Ordering::Relaxed) {
+            0 => None,
+            tries => Some(tries),
+        }
     }
 
     fn random_u32(&self) -> u32 {
